@@ -103,50 +103,126 @@ module MicroAgent
       end
 
       def handle_chat_prompt(prompt)
-        @messages << {role: "user", content: prompt}
+        system_prompt = <<~PROMPT
+          You are an expert AI assistant and exceptional senior software developer with vast knowledge across multiple programming languages, frameworks, and best practices.
 
-        puts "\nThinking..."
+          <code_formatting_info>
+            Use 2 spaces for code indentation
+          </code_formatting_info>
+
+          <diff_spec>
+            For code modifications, use these tags:
+            
+            - <file path="/path/to/file">: For complete file contents
+            - <diff path="/path/to/file">: For partial changes in GNU diff format
+              
+            GNU diff format:
+            @@ -X,Y +A,B @@
+            - X: Original starting line
+            - Y: Original line count
+            - A: Modified starting line
+            - B: Modified line count
+            
+            (-) lines: Removed
+            (+) lines: Added
+            Unmarked: Context
+          </diff_spec>
+
+          IMPORTANT:
+          1. Always provide complete code, never partial snippets
+          2. Think holistically before making changes
+          3. Consider all file dependencies and impacts
+          4. Use clear, maintainable code structure
+          5. Split functionality into modules when appropriate
+          6. Current working directory: #{Dir.pwd}
+        PROMPT
+
+        puts "\n🔍 Analyzing codebase for context..."
+        relevant_files = MicroAgent::Utils.find_relevant_files(Dir.pwd, prompt)
+
+        context_message = if !relevant_files.empty?
+          puts "\n📁 Found relevant files:"
+          relevant_files.each { |f| puts "  📄 #{f}" }
+
+          files_with_contents = relevant_files.map do |file|
+            content = File.read(file)
+            <<~FILE
+              <file path="#{file}">
+              #{content}
+              </file>
+            FILE
+          end.join("\n\n")
+
+          "Project context:\n#{files_with_contents}\n\nUser request: #{prompt}"
+        else
+          prompt
+        end
+
+        puts "\n🤔 Processing request..."
         begin
+          messages = if @llm.is_a?(Langchain::LLM::Anthropic)
+            [
+              {role: "assistant", content: system_prompt},
+              {role: "user", content: context_message}
+            ]
+          else
+            [
+              {role: "system", content: system_prompt},
+              {role: "user", content: context_message}
+            ]
+          end
+
           response = if @llm.is_a?(Langchain::LLM::Anthropic)
             @llm.chat(
-              messages: @messages,
+              messages: messages,
               stream: true
             ) do |chunk|
-              # Parse and handle the streaming response
               if chunk.is_a?(String)
                 print chunk
-              elsif chunk.is_a?(Hash)
-                case chunk["type"]
-                when "content_block_delta"
-                  if chunk.dig("delta", "text")
-                    print chunk["delta"]["text"]
-                  end
-                when "message_delta", "message_start", "message_stop",
-                     "content_block_start", "content_block_stop", "ping"
-                  # Ignore these control messages
-                else
-                  # For debugging unknown message types
-                  puts "\nUnknown chunk type: #{chunk["type"]}" if ENV["DEBUG"]
-                end
+              elsif chunk.is_a?(Hash) && chunk.dig("delta", "text")
+                print chunk["delta"]["text"]
               end
               $stdout.flush
             end
           else
-            @llm.chat(messages: @messages) do |chunk|
+            @llm.chat(messages: messages) do |chunk|
               print chunk
               $stdout.flush
             end
           end
 
-          @messages << {
-            role: "assistant",
-            content: response.chat_completion
-          }
+          response_content = response.chat_completion
+          @messages.concat(messages)
+          @messages << {role: "assistant", content: response_content}
+
+          if response_content.match?(/<(?:file|diff) path="[^"]+">/)
+            puts "\n\n📝 Code modifications detected"
+            changes = parse_changes(response_content)
+
+            changes.each do |file_path, content|
+              puts "\n📄 #{file_path}"
+              show_diff(file_path, content)
+              print "💾 Apply changes? (y/n): "
+              if gets.chomp.downcase == "y"
+                FileUtils.mkdir_p(File.dirname(file_path))
+                File.write(file_path, content)
+                puts "✅ Changes applied"
+              else
+                puts "❌ Changes discarded"
+              end
+            end
+          end
+
           puts "\n"
         rescue => e
-          puts "\n\e[31mError:\e[0m #{e.message}"
-          puts "Response: #{response.inspect}" if ENV["DEBUG"]
-          puts e.backtrace if ENV["DEBUG"]
+          puts "\n❌ Error: #{e.message}"
+          if ENV["DEBUG"]
+            puts "🔍 Messages:"
+            puts messages.inspect
+            puts "🔍 Response:"
+            puts response.inspect if defined?(response)
+            puts e.backtrace
+          end
         end
       end
 
